@@ -1,0 +1,1066 @@
+<script>
+/*!
+ * 교사 화면 — 🪑 감독 · 📋 출석부 · 🧑‍🏫 명단 · 📌 지정석
+ * © 2026 티쳐무 · 모든 권리 보유
+ */
+/* 출결은 셋뿐 — 출석 · 결석 · 사유 (지각 · 조퇴 · 자리비움 같은 일은 「사유」 + 메모로 적는다) */
+var STATUS_KEY = { '출석': 'present', '결석': 'absent', '사유': 'excused', '미': 'miss' };
+/* 출석부 칸에 적는 글자 (서버 finals_ 의 값 → [글자, 색]) */
+var MARK = { '출석': ['○', 'o'], '결석': ['✕', 'x'], '사유': ['사', 's'], '미': ['미', 'miss'], '예정': ['1', 'ap'] };
+var MODES = [
+  { key: 'detail', label: '📝 자세히' },
+  { key: '출석', label: '✔ 출석', cls: 'm-present' },
+  { key: '결석', label: '결석', cls: 'm-absent' },
+  { key: '사유', label: '사유', cls: 'm-excused' }
+];
+var MEMO_CHIPS = ['출석 표시했으나 자리에 없음', '병원(사전 연락)', '학교 행사', '보호자 연락 후 조기 귀가', '자리 옮김'];
+
+var T = {
+  /* 체험판 · 미리보기는 새로 고칠 때마다 가짜 시트가 새로 깔리므로 지난 접속표를 쓰지 않는다 */
+  token: BOOT_DATA.preview ? null : store('wv27-t'), name: store('wv27-tn') || '', tab: store('wv27-tab') || 'sup',
+  date: '', period: 0, mode: 'detail', board: null, ver: '', roster: null, poll: null, search: '',
+  sheet: null, view: store('wv27-view') || '', filter: store('wv27-filter') || '',
+  /* 명단 탭에서 고쳤지만 아직 저장하지 않은 줄 — { 열쇠: { g, c, n, name, d, label } } */
+  drafts: {}
+};
+
+/* ── 로그인 ── */
+function tGate(msg) {
+  $('app').classList.add('hidden');
+  $('who').classList.add('hidden');
+  var gate = $('gate');
+  gate.classList.remove('hidden');
+  var nm = h('input', { type: 'text', maxlength: '6', autocomplete: 'off', placeholder: '예: 김선생' });
+  var pw = h('input', { type: 'password', maxlength: '30', autocomplete: 'current-password' });
+  var box = h('div');
+  var btn = h('button', { class: 'btn primary', type: 'submit', style: 'width:100%;margin-top:6px' }, '들어가기');
+  fill(gate, h('form', {
+    onsubmit: function (e) {
+      e.preventDefault();
+      var n = nm.value.trim();
+      if (!/^[가-힣]{2,6}$/.test(n)) { fill(box, h('div', { class: 'msg' }, '이름은 한글 2~6자로 적어 주세요.')); return; }
+      if (!pw.value) { fill(box, h('div', { class: 'msg' }, '교사용 비밀번호를 넣어 주세요.')); return; }
+      btn.disabled = true;
+      call('apiTLogin', [n, pw.value]).then(function (r) {
+        btn.disabled = false;
+        if (!r.ok) { fill(box, h('div', { class: 'msg' }, r.msg)); return; }
+        T.token = r.token; T.name = r.name;
+        store('wv27-t', r.token); store('wv27-tn', r.name);
+        T.date = courseDate(r.today);
+        start();
+      });
+    }
+  },
+    h('h2', null, '🧑‍🏫 교사 로그인'),
+    h('p', { class: 'note' }, '이름은 출결을 기록할 때 「감독 교사」 로 남습니다.'),
+    h('label', { class: 'field' }, h('span', null, '이름'), nm),
+    h('label', { class: 'field' }, h('span', null, '교사용 비밀번호'), pw),
+    btn, box));
+  if (msg) fill(box, h('div', { class: 'msg info' }, msg));
+  nm.focus();
+}
+
+function tLogout(msg) {
+  if (T.poll) { T.poll.stop(); T.poll = null; }
+  if (T.token) call('apiLogout', [T.token], { quiet: true });
+  closeModal(); PIN_DRAW = null;
+  T.token = null; T.board = null; T.roster = null; T.ver = ''; T.drafts = {};
+  store('wv27-t', null); store('wv27-tn', null);
+  tGate(msg);
+}
+
+/** 서버가 「다시 들어오세요」 라고 하면 로그인 화면으로 */
+function tCall(fn, args, opts) {
+  return call(fn, [T.token].concat(args || []), opts).then(function (r) {
+    if (!r.ok && r.relogin) { tLogout('접속이 끝났습니다. 다시 들어와 주세요.'); return { ok: false, msg: '' }; }
+    return r;
+  });
+}
+
+function start() {
+  $('gate').classList.add('hidden');
+  $('app').classList.remove('hidden');
+  var who = $('who');
+  who.classList.remove('hidden');
+  fill(who, [
+    h('span', { class: 'who-name' }, T.name + ' 선생님'),
+    h('button', { class: 'btn small pinbtn', type: 'button', onclick: openPinReset }, '🔑 학생 PIN 초기화'),
+    h('button', { class: 'btn small', type: 'button', onclick: function () { confirmLeave(function () { tLogout(); }); } }, '나가기')]);
+  if (!T.date) T.date = courseDate(todayLocal());
+  loadRoster();
+  showTab(T.tab);
+}
+
+function todayLocal() {
+  var d = new Date();
+  var mm = d.getMonth() + 1, dd = d.getDate();
+  return d.getFullYear() + '-' + (mm < 10 ? '0' : '') + mm + '-' + (dd < 10 ? '0' : '') + dd;
+}
+
+/** 화면을 열 때 보여 줄 날 — 운영하는 날이면 오늘, 아니면 다음 운영일(끝났으면 마지막 날) */
+function courseDate(today) {
+  var next = BOOT_DATA.dates.filter(function (d) { return d >= today; });
+  return next.length ? next[0] : BOOT_DATA.dates[BOOT_DATA.dates.length - 1];
+}
+
+function loadRoster() {
+  return tCall('apiTRoster', [], { quiet: true }).then(function (r) {
+    if (r.ok) {
+      T.roster = r.list;
+      if (T.tab === 'class') renderRoster();
+      if (T.tab === 'sup') renderFind();
+      if (T.tab === 'fixed') renderFixed();
+      if (PIN_DRAW) PIN_DRAW();
+      if (FX_DRAW) FX_DRAW();
+    }
+  });
+}
+
+/* ── 탭 ── */
+var TABS = [
+  { key: 'sup', label: '🪑 감독' },
+  { key: 'roll', label: '📋 출석부' },
+  { key: 'class', label: '🧑‍🏫 명단' },
+  { key: 'fixed', label: '📌 지정석' }
+];
+function showTab(key) {
+  /* 명단 탭에서 저장하지 않은 줄이 있으면 먼저 묻는다 */
+  if (T.tab === 'class' && key !== 'class' && classDirty().length) { confirmLeave(function () { showTab(key); }); return; }
+  T.tab = key; store('wv27-tab', key);
+  fill($('tabs'), TABS.map(function (t) {
+    return h('button', { class: 'tab' + (t.key === key ? ' on' : ''), type: 'button', onclick: function () { showTab(t.key); } }, t.label);
+  }));
+  if (T.poll) { T.poll.stop(); T.poll = null; }
+  closeModal();
+  if (key === 'sup') { buildSup(); T.ver = ''; loadBoard(false); T.poll = poller(function () { return loadBoard(true); }, 10000); }
+  if (key === 'roll') buildRoll();
+  if (key === 'class') buildRoster();
+  if (key === 'fixed') buildFixed();
+}
+
+/* ═════════ 🪑 감독 ═════════ */
+function buildSup() {
+  var search = h('input', { type: 'text', id: 'q', maxlength: '10', placeholder: '🔎 이름 또는 학번 찾기', value: T.search, autocomplete: 'off',
+    oninput: function () { T.search = search.value.trim(); renderMap(); renderFind(); } });
+  var date = h('input', { type: 'date', value: T.date, id: 'supDate', onchange: function () { if (date.value) goDate(date.value); } });
+  fill($('pane'), [
+    h('div', { class: 'pillrow' },
+      h('span', { class: 'pill' }, '배정 ', h('b', { id: 'cTaken' }, '0'), ' 석 · 빈자리 ', h('b', { id: 'cFree' }, '0'), ' 석'),
+      h('span', { class: 'pill' }, '갱신 ', h('span', { id: 'updated' }, '-')),
+      /* 시트 메뉴로 시간 제한을 잠시 풀었을 때만 보인다 */
+      h('span', { class: 'pill warn hidden', id: 'freePill' }),
+      /* 찾기 칸은 줄 맨 끝 — 휴대폰에서 줄이 접혀도 결과 상자가 바로 밑에 온다 */
+      h('span', { class: 'pill search' }, search)),
+    /* 찾기 결과 — 검색창 바로 밑 (찾는 글이 있을 때만 보인다) */
+    h('div', { class: 'findpanel noprint hidden', id: 'findList' }),
+    h('div', { class: 'card noprint' },
+      h('div', { class: 'toolbar' },
+        h('span', { class: 'seg' },
+          h('button', { class: 'btn', type: 'button', title: '앞 운영일', onclick: function () { stepDate(-1); } }, '◀'),
+          date,
+          h('button', { class: 'btn', type: 'button', title: '다음 운영일', onclick: function () { stepDate(1); } }, '▶'),
+          h('button', { class: 'btn', type: 'button', onclick: function () { T.period = 0; goDate(todayLocal()); } }, '오늘')),
+        h('span', { class: 'seg', id: 'periods' }),
+        h('span', { class: 'seg', id: 'modes' }),
+        h('span', { class: 'counts', id: 'counts' })),
+      h('div', { class: 'toolbar' }, h('div', { class: 'hint', id: 'hint' }))),
+    h('div', { class: 'card' },
+      h('div', { class: 'mapbox', id: 'mapbox' }),
+      h('div', { class: 'legend' },
+        h('span', null, h('i', { class: 'l1' }), '1학년'),
+        h('span', null, h('i', { class: 'l2' }), '2학년'),
+        h('span', null, '줄무늬 = 결석 · 사유 · 미(끝난 교시에 자리 없음)'),
+        h('span', null, '흐린 이름 = 고른 교시를 신청하지 않음'),
+        h('span', null, '📌 = 지정석'),
+        h('span', null, h('i', { class: 'lh' }), '점선 = 지정석을 맡아 두었고 아직 앉지 않음'),
+        h('span', null, '📝 = 메모 있음'),
+        h('span', { id: 'supNames' }))),
+    h('div', { class: 'card' }, h('h3', { style: 'margin-top:0' }, '🚪 신청했지만 자리를 안 고른 학생 ', h('span', { id: 'missCnt', class: 'tag bad' }, '0')),
+        h('p', { class: 'note' }, '위에서 고른 교시가 오전이면 오전 신청 학생, 오후면 오후 신청 학생이 나옵니다. 결석이면 [결석], 병원 · 행사 등으로 빠지면 [자세히] 에서 「사유」 와 메모를 남기세요.'),
+        h('p', { class: 'note pre' }, '📌 ', h('b', null, '담임 선생님은 결석 사유를 미리 적어 둘 수 있습니다.'),
+          ' 위 날짜 칸에서 빠지는 날을 고르면 그날 신청한 학생이 여기 나옵니다. [자세히] → 「모두 사유」 와 메모(예: 병원 · 가족 여행)를 저장하세요. ' +
+          '미리 적어도 그날 감독 교사로 이름이 남지 않습니다.'),
+        h('div', { id: 'missList' }))
+  ]);
+  zoomBar($('mapbox'));
+  renderControls();
+}
+
+function goDate(d) {
+  T.date = d; T.ver = ''; T.board = null;
+  if ($('supDate')) $('supDate').value = d;
+  loadBoard(false);
+}
+/** 앞 · 다음 운영일로 (토 · 일은 건너뛴다) */
+function stepDate(n) {
+  var D = BOOT_DATA.dates;
+  var list = D.filter(function (d) { return n > 0 ? d > T.date : d < T.date; });
+  if (!list.length) { toast(n > 0 ? '마지막 운영일입니다.' : '첫 운영일입니다.'); return; }
+  goDate(n > 0 ? list[0] : list[list.length - 1]);
+}
+/** 처음 열었을 때 고를 교시 — 오늘이면 지금 교시(쉬는 시간이면 다음 교시), 다른 날이면 1교시 */
+function autoPeriod(b) {
+  if (b.date !== b.today) return 1;
+  for (var k = 0; k < BOOT_DATA.periods.length; k++) if (b.hm < BOOT_DATA.periods[k].e) return k + 1;
+  return BOOT_DATA.periods.length;
+}
+function halfIdx() { return T.period <= 2 ? 0 : 1; }
+
+function renderControls() {
+  fill($('periods'), BOOT_DATA.periods.map(function (P, k) {
+    return h('button', { class: 'btn' + (T.period === k + 1 ? ' on' : ''), type: 'button', title: P.s + '~' + P.e,
+      onclick: function () { T.period = k + 1; renderControls(); renderMap(); renderMiss(); } }, (k + 1) + '교시');
+  }));
+  fill($('modes'), MODES.map(function (m) {
+    return h('button', { class: 'btn mode ' + (m.cls || '') + (T.mode === m.key ? ' on' : ''), type: 'button',
+      onclick: function () { T.mode = m.key; renderControls(); } }, m.label);
+  }));
+  var P = BOOT_DATA.periods[(T.period || 1) - 1];
+  $('hint').textContent = BOOT_DATA.halves[halfIdx()] + ' ' + (T.period || 1) + '교시 (' + P.s + '~' + P.e + ') · ' + (T.mode === 'detail'
+    ? '좌석을 누르면 출결 · 메모 · PIN 초기화 창이 열립니다.'
+    : '좌석을 누르면 「' + T.mode + '」 표시를 하고, 다시 누르면 풉니다.');
+}
+
+function loadBoard(quiet) {
+  if (!T.token) return Promise.resolve();
+  return tCall('apiTBoard', [T.date, quiet ? T.ver : ''], { quiet: quiet }).then(function (r) {
+    if (!r.ok) { if (!quiet && r.msg) toast(r.msg, 4000); return; }
+    if (!(r.same && T.board)) T.board = r;
+    T.ver = r.ver;
+    if ($('updated')) $('updated').textContent = nowText();
+    var fp = $('freePill');
+    if (fp) {
+      fp.textContent = r.free ? '⏱ 시간 제한 해제 중 — ' + r.free + '까지 (시트 메뉴에서 다시 켜기)' : '';
+      fp.classList.toggle('hidden', !r.free);
+    }
+    if (!T.period) { T.period = autoPeriod(T.board); if (T.tab === 'sup') renderControls(); }
+    if (T.tab === 'sup') { renderMap(); renderMiss(); renderFind(); }
+  });
+}
+
+function bySeat() {
+  var m = {};
+  (T.board ? T.board.list : []).forEach(function (s) { if (s.seat) m[s.seat] = s; });
+  return m;
+}
+function matches(s) {
+  var q = T.search;
+  if (!q) return false;
+  return s.name.indexOf(q) >= 0 || s.sid.indexOf(q) >= 0;
+}
+/** 고른 교시의 값 — 선생님 표시가 있으면 그것, 없으면 서버가 셈한 값(출석 · 미 · 예정 · '' 신청 안 함) */
+function pOf(s) { return s.p[T.period - 1] || s.df[T.period - 1]; }
+/** 고른 교시(오전 · 오후)를 신청했는가 */
+function inHalf(s) { return s.hv[halfIdx()]; }
+
+function renderMap() {
+  if (!$('mapbox') || !T.period) return;
+  var b = T.board;
+  var seats = bySeat();
+  var taken = Object.keys(seats).length;
+  $('cTaken').textContent = taken;
+  $('cFree').textContent = BOOT_DATA.seatMax - taken;
+  /* 고른 교시를 신청한 학생만 센다 */
+  var cnt = { '신청': 0, '출석': 0, '결석': 0, '사유': 0, '미': 0, '예정': 0 };
+  (b ? b.list : []).forEach(function (s) {
+    if (inHalf(s)) cnt['신청']++;
+    var p = pOf(s);
+    if (cnt[p] !== undefined) cnt[p]++;
+  });
+  var color = { '신청': '#1f2937', '출석': '#15803d', '결석': '#374151', '사유': '#0f766e', '미': '#b91c1c', '예정': '#6b7280' };
+  fill($('counts'), Object.keys(cnt).map(function (k) {
+    return h('span', null, ({ '미': '미입실', '예정': '아직' }[k] || k) + ' ', h('b', { style: 'color:' + color[k] }, cnt[k]));
+  }));
+  $('supNames').textContent = b ? dateLabel(b.date) + '(' + b.dayName + ') 감독 교사 — ' + BOOT_DATA.halves.map(function (hf, i) {
+    return hf + ': ' + (b.sups && b.sups[i] && b.sups[i].length ? b.sups[i].join(', ') : '아직 없음');
+  }).join(' · ') : '';
+  drawMap($('mapbox'), function (no) {
+    var s = seats[no];
+    if (!s) return { cls: 'empty', title: no + '번 · 빈자리' };
+    var p = pOf(s);
+    var key = STATUS_KEY[p] || '';
+    var fixed = !!s.fx && s.fx === no;
+    /* 지정석을 맡아 두었고 아직 앉았다고 알리지 않았으며 이 교시 표시도 없음 — 점선으로 흐리게 */
+    var wait = !!s.held && !s.p[T.period - 1];
+    var kids = [
+      h('span', { class: 'gb' }, s.g),
+      s.memo ? h('span', { class: 'memo-dot' }, '📝') : null,
+      s.half === '오전' || s.half === '오후' ? h('span', { class: 'hb ' + (s.half === '오전' ? 'am' : 'pm') }, s.half) : null,
+      h('span', { class: 'no corner' }, fixed ? h('span', { class: 'pin' }, '📌') : null, no),
+      nameSpan(s.name),
+      h('span', { class: 'sb' }, s.sid)
+    ];
+    if (p === '결석' || p === '사유' || p === '미') kids.push(h('span', { class: 'stl st-' + key }, p === '미' ? '미입실' : p));
+    return {
+      cls: 'taken clickable g' + s.g + (key ? ' st-' + key : '') + (inHalf(s) ? '' : ' off') + (s.half === '종일' ? '' : ' part') + (wait ? ' held' : '') + (matches(s) ? ' hit' : ''),
+      title: no + '번 · ' + s.sid + ' ' + s.name + ' (' + s.g + '학년 ' + s.c + '반 ' + s.n + '번) · ' + (s.half || '신청 안 한 날') +
+        (fixed ? '\n📌 지정석' + (s.held ? ' — 아직 앉았다고 알리지 않음' : '') : '') +
+        '\n' + BOOT_DATA.periods.map(function (P, k) { return (k + 1) + '교시: ' + valText(s.p[k] || s.df[k]); }).join(' · ') +
+        (s.memo ? '\n메모: ' + s.memo : ''),
+      kids: kids,
+      onclick: function () { seatClick(s); }
+    };
+  });
+}
+function valText(v) { return v === '미' ? '미입실' : (v || '신청 안 함'); }
+
+function seatClick(s) {
+  if (T.mode === 'detail') { openDetail(s); return; }
+  var cur = s.p[T.period - 1];
+  if (!inHalf(s) && !cur) { toast(s.name + ' 학생은 이날 ' + BOOT_DATA.halves[halfIdx()] + '을 신청하지 않았습니다.', 3500); return; }
+  var next = cur === T.mode ? '' : T.mode;
+  var patch = {};
+  patch['p' + T.period] = next;
+  applyPatch(s, patch, s.name + ' ' + T.period + '교시 → ' + (next || '표시 지움'));
+}
+
+/** 화면을 먼저 바꾸고 서버에 보낸다. 실패하면 서버 값으로 다시 그린다 */
+function applyPatch(s, patch, okMsg) {
+  var before = { p: s.p.slice(), memo: s.memo, seat: s.seat };
+  Object.keys(patch).forEach(function (k) {
+    if (k === 'clearSeat') s.seat = 0;
+    else if (k === 'memo') s.memo = patch.memo;
+    else s.p[Number(k.slice(1)) - 1] = patch[k];
+  });
+  renderMap(); renderMiss();
+  return tCall('apiTUpdate', [T.date, s.id, patch]).then(function (r) {
+    if (!r.ok) {
+      s.p = before.p; s.memo = before.memo; s.seat = before.seat;
+      renderMap(); renderMiss();
+      if (r.msg) modal('저장하지 못했습니다', h('p', null, r.msg));
+      return r;
+    }
+    if (okMsg) toast(okMsg);
+    T.ver = '';
+    if (patch.clearSeat) loadBoard(true);        // 자리를 빼면 서버가 지난 교시 출석을 남기므로 다시 받는다
+    return r;
+  });
+}
+
+function statusRow(s, k) {
+  var P = BOOT_DATA.periods[k];
+  var row = h('div', { class: 'row' });
+  var on = s.hv[k < 2 ? 0 : 1];
+  function draw() {
+    var cur = s._draft[k];
+    fill(row, [h('b', { title: P.s + '~' + P.e }, (k + 1) + '교시')].concat(!on && !cur ? [h('span', { class: 'note' }, '신청하지 않은 시간')]
+      : BOOT_DATA.statuses.map(function (st) {
+        return h('button', { class: 'btn small' + (cur === st ? ' on' : ''), type: 'button',
+          onclick: function () { s._draft[k] = cur === st ? '' : st; draw(); } }, st);
+      }).concat([h('span', { class: 'note' }, cur ? '' : '(표시 없음 → ' + valText(s.df[k]) + ')')])));
+  }
+  draw();
+  return row;
+}
+
+function openDetail(s) {
+  s._draft = s.p.slice();
+  var memo = h('textarea', { rows: '3', maxlength: String(BOOT_DATA.memoMax), placeholder: '예: 출석 표시했으나 자리에 없음 / 병원(사전 연락)' });
+  memo.value = s.memo || '';
+  var counter = h('div', { class: 'counter' });
+  function cnt() { counter.textContent = memo.value.length + ' / ' + BOOT_DATA.memoMax + '자'; }
+  memo.addEventListener('input', cnt); cnt();
+  /* 신청한 교시에 한꺼번에 — 종일이면 오전 · 오후 · 모두를 고를 수 있다 */
+  function setAll(hvs, st) { s._draft.forEach(function (x, k) { if (hvs[k < 2 ? 0 : 1] && s.hv[k < 2 ? 0 : 1]) s._draft[k] = st; }); redraw(); }
+  var sets = s.half === '종일' ? [['모두', [1, 1]], ['오전', [1, 0]], ['오후', [0, 1]]] : (s.half ? [['모두', [1, 1]]] : []);
+  var both = sets.length ? h('div', { class: 'row' }, h('b', null, '함께'),
+    sets.map(function (a) {
+      return BOOT_DATA.statuses.map(function (st) {
+        return h('button', { class: 'btn small', type: 'button', onclick: function () { setAll(a[1], st); } }, a[0] + ' ' + st);
+      });
+    })) : null;
+  var rowsBox = h('div');
+  function redraw() { fill(rowsBox, BOOT_DATA.periods.map(function (P, k) { return statusRow(s, k); })); }
+  redraw();
+  var body = h('div', null,
+    h('p', { class: 'note', style: 'margin-top:0' },
+      s.g + '학년 ' + s.c + '반 ' + s.n + '번 · 이날 ' + (s.half ? s.half + ' 신청' : '신청 안 함') + ' (전체: ' + (s.dt || '없음') + ')' +
+      (s.held ? ' · 📌 지정석 ' + s.seat + '번을 맡아 둠 (아직 앉았다고 알리지 않음)'
+        : (s.seat ? ' · 처음 자리 고른 때 ' + (s.fa || s.at || '').slice(11, 16) + ' · 바꾼 횟수 ' + (s.ch || 0) + '번' : ' · 이날 자리를 고르지 않음') +
+          (s.fx ? ' · 📌 지정석 ' + s.fx + '번' : '')) +
+      ' · PIN ' + (s.pin ? '정함' : '아직 안 정함')),
+    rowsBox, both,
+    h('div', { class: 'row' }, h('b', null, '메모')),
+    memo, counter,
+    h('div', { class: 'row' }, MEMO_CHIPS.map(function (c) {
+      return h('button', { class: 'btn small', type: 'button', onclick: function () {
+        memo.value = (memo.value ? memo.value + ' / ' : '') + c;
+        memo.value = memo.value.slice(0, BOOT_DATA.memoMax); cnt();
+      } }, c);
+    })));
+  var buttons = [
+    { label: '🔑 PIN 초기화', cls: 'danger', onclick: function () { resetPin(s); return false; } }
+  ];
+  /* 지정석은 빼도 다시 맡아 두므로 「자리 빼기」 를 두지 않는다 — 지정석 탭에서 바꾸거나 푼다 */
+  if (s.seat && !s.held && s.seat !== s.fx) buttons.push({ label: '자리 빼기', cls: 'danger', onclick: function () {
+    ask('자리 빼기', s.seat + '번에서 ' + s.name + ' 학생을 뺄까요? 학생이 다시 자리를 고를 수 있습니다.', '빼기').then(function (y) {
+      if (y) applyPatch(s, { clearSeat: true }, s.name + ' 학생을 자리에서 뺐습니다.');
+    });
+  } });
+  buttons.push({ label: '취소' });
+  buttons.push({ label: '저장', cls: 'primary', onclick: function () {
+    var patch = {};
+    s._draft.forEach(function (v, k) { if (v !== s.p[k]) patch['p' + (k + 1)] = v; });
+    var m = memo.value.trim();
+    if (m !== (s.memo || '')) patch.memo = m;
+    if (!Object.keys(patch).length) return true;
+    applyPatch(s, patch, s.name + ' 학생 기록을 저장했습니다.');
+    return true;
+  } });
+  modal((s.seat ? s.seat + '번 · ' : '') + s.sid + ' ' + s.name, body, buttons);
+}
+
+function resetPin(s) {
+  ask('PIN 초기화', s.sid + ' ' + s.name + ' 학생의 PIN 을 지울까요? 학생이 다음에 들어올 때 새 PIN 을 정합니다. ' +
+    '지금 들어와 있는 화면은 닫힙니다.', '초기화').then(function (y) {
+    if (!y) return;
+    tCall('apiTResetPin', [s.id]).then(function (r) {
+      if (r.ok) { toast(r.msg, 3500); s.pin = false; loadRoster(); } else if (r.msg) modal('초기화하지 못했습니다', h('p', null, r.msg));
+    });
+  });
+}
+
+
+function renderMiss() {
+  var box = $('missList');
+  if (!box || !T.period) return;
+  if (T.board && !T.board.openDay) {
+    $('missCnt').textContent = '0명';
+    fill(box, h('p', { class: 'note' }, dateLabel(T.board.date) + '(' + T.board.dayName + ')은 자기주도학습이 없는 날입니다.'));
+    return;
+  }
+  /* 지정석을 맡아 두었지만 아직 앉았다고 알리지 않은 학생도 여기 나온다 */
+  var hi = halfIdx(), k0 = hi * 2;
+  var list = (T.board ? T.board.list : []).filter(function (s) { return s.hv[hi] && (!s.seat || s.held); })
+    .sort(function (a, b) { return a.sid < b.sid ? -1 : 1; });
+  $('missCnt').textContent = BOOT_DATA.halves[hi] + ' ' + list.length + '명';
+  if (!list.length) { fill(box, h('p', { class: 'note' }, BOOT_DATA.halves[hi] + ' 신청 학생이 모두 자리를 골랐습니다.')); return; }
+  function absent(s) { var o = {}; o['p' + (k0 + 1)] = '결석'; o['p' + (k0 + 2)] = '결석'; return o; }
+  fill(box, h('div', { class: 'rollwrap' }, h('table', { class: 'list' },
+    h('thead', null, h('tr', null, h('th', null, '학번'), h('th', null, '이름'), h('th', null, '이날 신청'),
+      h('th', null, (k0 + 1) + '교시'), h('th', null, (k0 + 2) + '교시'), h('th', null, ''))),
+    h('tbody', null, list.map(function (s) {
+      return h('tr', null,
+        h('td', null, h('span', { class: 'tag g' + s.g }, s.g + '학년'), ' ', s.sid),
+        h('td', null, s.name,
+          s.held ? h('div', { class: 'note' }, '📌 지정석 ' + s.seat + '번 — 아직 앉았다고 알리지 않음') : null,
+          s.memo ? h('div', { class: 'note' }, '📝 ' + s.memo) : null),
+        h('td', null, s.half),
+        h('td', null, valText(s.p[k0] || s.df[k0])), h('td', null, valText(s.p[k0 + 1] || s.df[k0 + 1])),
+        h('td', null,
+          h('button', { class: 'btn small', type: 'button', onclick: function () { applyPatch(s, absent(s), s.name + ' ' + (k0 + 1) + '·' + (k0 + 2) + '교시 결석'); } }, '결석'),
+          ' ',
+          h('button', { class: 'btn small', type: 'button', onclick: function () { openDetail(s); } }, '자세히')));
+    })))));
+}
+
+/** 찾기 결과 — 검색창 바로 밑에 펼친다. 찾는 글을 지우면 접힌다 */
+var FIND_MAX = 10;
+function renderFind() {
+  var box = $('findList');
+  if (!box) return;
+  if (!T.search) { box.classList.add('hidden'); fill(box, null); return; }
+  box.classList.remove('hidden');
+  var head = function (txt) {
+    return h('div', { class: 'fp-head' }, h('b', null, txt),
+      h('button', { class: 'btn small', type: 'button', onclick: clearFind }, '✕ 닫기'));
+  };
+  if (!T.roster) { fill(box, [head('🔎 「' + T.search + '」 찾는 중'), h('p', { class: 'note' }, '명단을 불러오는 중…')]); return; }
+  var today = {};
+  (T.board ? T.board.list : []).forEach(function (s) { today[s.id] = s; });
+  var all = T.roster.filter(matches);
+  if (!all.length) { fill(box, [head('🔎 「' + T.search + '」'), h('p', { class: 'note' }, '찾는 학생이 명단에 없습니다.')]); return; }
+  var list = all.slice(0, FIND_MAX);
+  fill(box, [
+    head('🔎 「' + T.search + '」 찾은 학생 ' + all.length + '명'),
+    h('div', { class: 'fp-list' }, list.map(function (s) {
+      var t = today[s.id];
+      var st = t ? t.p.map(function (v, k) { return v ? (k + 1) + '교시 ' + v : ''; }).filter(Boolean).join(' · ') : '';
+      return h('div', { class: 'fp-row' },
+        h('span', { class: 'tag g' + s.g }, s.g + '학년'),
+        h('span', { class: 'fp-sid' }, s.sid),
+        h('b', null, s.name),
+        h('span', { class: 'note' }, '신청 ' + (s.dt || '없음')),
+        h('span', { class: 'fp-seat' + (t && t.seat && !t.held ? ' on' : '') },
+          t && t.seat ? (t.held ? '📌 ' + t.seat + '번 지정석 (아직 안 앉음)' : t.seat + '번 자리') : (s.fx ? '📌 지정석 ' + s.fx + '번 · 이날 자리 없음' : '자리 없음')),
+        st ? h('span', { class: 'note' }, st) : null,
+        t && t.memo ? h('span', { class: 'note' }, '📝 ' + t.memo) : null,
+        t ? h('button', { class: 'btn small fp-go', type: 'button', onclick: function () {
+          if (t.seat) scrollToSeat($('mapbox'), t.seat);
+          openDetail(t);
+        } }, '이날 기록') : h('span', { class: 'note' }, '이날 신청 없음'));
+    })),
+    all.length > FIND_MAX ? h('p', { class: 'note' }, '그 밖에 ' + (all.length - FIND_MAX) + '명 더 있습니다. 이름이나 학번을 더 적어 주세요.') : null
+  ]);
+}
+function clearFind() {
+  T.search = '';
+  if ($('q')) { $('q').value = ''; $('q').focus(); }
+  renderMap(); renderFind();
+}
+
+/* ═════════ 🔑 PIN 초기화 — 맨 위 단추, 어느 탭에서나 ═════════ */
+function openPinReset() {
+  if (!T.roster) loadRoster();
+  var q = h('input', { type: 'text', maxlength: '10', placeholder: '이름 또는 학번', autocomplete: 'off', class: 'pin-q' });
+  var box = h('div', { class: 'pin-list' });
+  /* 「정말 지울까요?」 를 띄운 학생 아이디 */
+  var asking = '';
+  function draw() {
+    if (!box.isConnected) return;           // 창을 닫은 뒤에 명단이 늦게 와도 그리지 않는다
+    var s = q.value.trim();
+    if (!T.roster) { fill(box, h('p', { class: 'note' }, '명단을 불러오는 중…')); return; }
+    if (!s) { fill(box, h('p', { class: 'note' }, 'PIN 을 잊은 학생의 이름이나 학번을 적어 주세요.')); return; }
+    var all = T.roster.filter(function (st) { return st.name.indexOf(s) >= 0 || st.sid.indexOf(s) >= 0; });
+    if (!all.length) { fill(box, h('p', { class: 'note' }, '찾는 학생이 명단에 없습니다.')); return; }
+    fill(box, [all.slice(0, FIND_MAX).map(function (st) {
+      var act;
+      if (asking === st.id) {
+        act = h('span', { class: 'pin-ask' }, '정말 지울까요? ',
+          h('button', { class: 'btn small danger', type: 'button', onclick: function () { doReset(st); } }, '지우기'),
+          h('button', { class: 'btn small', type: 'button', onclick: function () { asking = ''; draw(); } }, '취소'));
+      } else if (st.pin) {
+        act = h('button', { class: 'btn small danger', type: 'button', onclick: function () { asking = st.id; draw(); } }, '🔑 초기화');
+      } else {
+        act = h('span', { class: 'tag warn' }, 'PIN 아직 없음');
+      }
+      return h('div', { class: 'pin-row' },
+        h('span', { class: 'tag g' + st.g }, st.g + '학년'),
+        h('span', { class: 'fp-sid' }, st.sid),
+        h('b', null, st.name),
+        h('span', { class: 'note' }, st.c + '반 ' + st.n + '번'),
+        act);
+    }), all.length > FIND_MAX ? h('p', { class: 'note' }, '그 밖에 ' + (all.length - FIND_MAX) + '명 더 — 더 자세히 적어 주세요.') : null]);
+  }
+  function doReset(st) {
+    tCall('apiTResetPin', [st.id]).then(function (r) {
+      if (!r.ok) { if (r.msg) toast(r.msg, 4000); return; }
+      asking = '';
+      st.pin = false;
+      (T.board ? T.board.list : []).forEach(function (x) { if (x.id === st.id) x.pin = false; });
+      toast(r.msg, 3500);
+      draw();
+      loadRoster();
+    });
+  }
+  q.addEventListener('input', function () { asking = ''; draw(); });
+  PIN_DRAW = draw;
+  modal('🔑 학생 PIN 초기화', h('div', null,
+    h('p', { class: 'note', style: 'margin-top:0' },
+      'PIN 을 잊은 학생을 찾아 초기화합니다. 학생은 다음에 들어올 때 새 PIN 4자리를 정합니다. 자리 · 출결 기록은 그대로 남습니다.'),
+    q, box), [{ label: '닫기' }]);
+  draw();
+}
+var PIN_DRAW = null;
+
+/* ═════════ 📋 출석부 — 1 · 2 · 3주차 / 15일 누적 ═════════
+   서버가 15일 치를 한 번에 보내고(apiTSheet), 주차 · 학년 · 반은 화면에서 거른다. */
+var WEEKS = [0, 1, 2];
+function buildRoll() {
+  if (!T.view) {
+    var i = BOOT_DATA.dates.indexOf(courseDate(todayLocal()));
+    T.view = 'w' + Math.floor(i / 5);
+  }
+  var sel = filterSelect(function () { renderRoll(); });
+  fill($('pane'), [
+    h('div', { class: 'card noprint' },
+      h('div', { class: 'rollhead' },
+        h('span', { class: 'seg', id: 'views' }), sel,
+        h('button', { class: 'btn', type: 'button', onclick: function () { loadRoll(); } }, '↻ 새로 불러오기'),
+        h('button', { class: 'btn primary', type: 'button', onclick: function () { window.print(); } }, '🖨 인쇄')),
+      h('div', { class: 'legend' },
+        h('span', null, '1 = 신청(아직 시작 전)'), h('span', null, '○ = 출석'), h('span', null, '✕ = 결석 · 사 = 사유'),
+        h('span', null, '미 = 신청했는데 그 교시가 끝날 때까지 자리도 표시도 없음'), h('span', null, '회색 칸 = 신청하지 않은 시간'),
+        h('span', null, '◤ = 메모 있음(칸을 누르면 보임)'))),
+    h('div', { class: 'card', id: 'rollBox' }, h('p', { class: 'note' }, '불러오는 중…')),
+    h('div', { class: 'card noprint', id: 'rollSum' })
+  ]);
+  drawViews();
+  loadRoll();
+}
+function drawViews() {
+  var items = WEEKS.map(function (w) {
+    var d = BOOT_DATA.dates;
+    return { k: 'w' + w, t: (w + 1) + '주차 (' + shortDate(d[w * 5]) + '~' + shortDate(d[w * 5 + 4]) + ')' };
+  }).concat([{ k: 'all', t: '15일 누적' }]);
+  fill($('views'), items.map(function (x) {
+    return h('button', { class: 'btn' + (T.view === x.k ? ' on' : ''), type: 'button',
+      onclick: function () { T.view = x.k; store('wv27-view', x.k); drawViews(); renderRoll(); } }, x.t);
+  }));
+}
+function shortDate(d) { return Number(d.slice(5, 7)) + '/' + Number(d.slice(8)); }
+
+/** 학년 · 반 거르기 — 출석부와 명단이 함께 쓴다. '' 전체 · '1' 1학년 · '1-6' 1학년 6반 */
+function filterSelect(then) {
+  var opts = [{ v: '', t: '전체' }];
+  [1, 2].forEach(function (g) {
+    opts.push({ v: String(g), t: g + '학년 전체' });
+    for (var c = 1; c <= BOOT_DATA.classMax; c++) opts.push({ v: g + '-' + c, t: g + '학년 ' + c + '반' });
+  });
+  var sel = h('select', { 'aria-label': '학년 · 반 고르기', onchange: function () { T.filter = sel.value; store('wv27-filter', T.filter); then(); } },
+    opts.map(function (o) { return h('option', { value: o.v }, o.t); }));
+  sel.value = T.filter;
+  return sel;
+}
+function inFilter(s) {
+  if (!T.filter) return true;
+  var p = T.filter.split('-');
+  return s.g === Number(p[0]) && (p.length < 2 || s.c === Number(p[1]));
+}
+function filterText() {
+  if (!T.filter) return '1·2학년';
+  var p = T.filter.split('-');
+  return p[0] + '학년' + (p[1] ? ' ' + p[1] + '반' : '');
+}
+
+function loadRoll() {
+  return tCall('apiTSheet', []).then(function (r) {
+    if (T.tab !== 'roll') return;
+    if (!r.ok) { if (r.msg) fill($('rollBox'), h('div', { class: 'msg' }, r.msg)); return; }
+    T.sheet = r;
+    renderRoll();
+  });
+}
+
+function renderRoll() {
+  if (!T.sheet || !$('rollBox')) return;
+  var list = T.sheet.students.filter(inFilter);
+  if (!list.length) {
+    fill($('rollBox'), h('p', { class: 'note' }, filterText() + ' 명단이 비어 있습니다. 「🧑‍🏫 명단」 탭에서 학생을 넣어 주세요.'));
+    fill($('rollSum'), null);
+    return;
+  }
+  if (T.view === 'all') renderTotal(list); else renderWeek(list, Number(T.view.slice(1)));
+}
+
+/** 메모 표시를 붙일 칸 — 그날 신청한 첫 교시 */
+function memoAt(c) { for (var k = 0; k < 4; k++) if (c.st[k]) return k; return 0; }
+
+/** 출석부 칸 하나 */
+function markCell(s, i, k, wk) {
+  var c = T.sheet.cells[s.id][i], v = c.st[k], m = MARK[v];
+  var cls = (m ? m[1] : 'na') + (T.sheet.dates[i] === T.sheet.today ? ' today' : '') + (c.memo && k === memoAt(c) ? ' has-memo' : '') + (wk ? ' wk' : '') + ' tap';
+  return h('td', { class: cls, title: c.memo || null, onclick: function () { dayDetail(s, i); } }, m ? m[0] : '');
+}
+
+function renderWeek(list, w) {
+  var R = T.sheet, idx = [0, 1, 2, 3, 4].map(function (i) { return w * 5 + i; });
+  var titleText = '2026학년도 동계방학 자기주도학습 출석부 — ' + filterText() + ' ' + (w + 1) + '주차 (' + dateLabel(R.dates[idx[0]]) + ' ~ ' + dateLabel(R.dates[idx[4]]) + ')';
+  var head = [
+    h('tr', null, ['연번', '학년', '반', '번호', '성명', '시간'].map(function (t) { return h('th', { rowspan: '2' }, t); }),
+      idx.map(function (i, d) { return h('th', { colspan: '2', class: 'wk' }, dateLabel(R.dates[i]) + ' (' + BOOT_DATA.days[d] + ')'); })),
+    h('tr', null, idx.map(function () { return [h('th', { class: 'wk', title: '오전 1교시 · 오후 3교시' }, '1/3'), h('th', { title: '오전 2교시 · 오후 4교시' }, '2/4')]; }))
+  ];
+  var body = list.map(function (s, n) {
+    function cells(hi) { return idx.map(function (i) { return [markCell(s, i, hi * 2, true), markCell(s, i, hi * 2 + 1)]; }); }
+    return h('tbody', { class: 'stu' },
+      h('tr', null, h('td', { rowspan: '2' }, n + 1), h('td', { rowspan: '2' }, s.g), h('td', { rowspan: '2' }, s.c), h('td', { rowspan: '2' }, s.n),
+        h('td', { rowspan: '2', class: 'nm' }, s.name, s.gone ? h('div', { class: 'note' }, '명단에서 빠짐') : null),
+        h('td', { class: 'hf' }, '오전'), cells(0)),
+      h('tr', null, h('td', { class: 'hf' }, '오후'), cells(1)));
+  });
+  var foot = h('tbody', { class: 'stu' }, BOOT_DATA.halves.map(function (hf, hi) {
+    return h('tr', null, h('td', { colspan: '6' }, hf + ' 감독 교사'), idx.map(function (i) { return h('td', { colspan: '2', class: 'wk' }, R.sups[i][hi].join(', ')); }));
+  }));
+  fill($('rollBox'), [
+    h('div', { class: 'print-title' }, titleText),
+    h('h3', { class: 'noprint', style: 'margin:0 0 8px;text-align:center' }, titleText),
+    h('div', { class: 'rollwrap' }, h('table', { class: 'roll' }, h('thead', null, head), body, foot))
+  ]);
+  /* 날마다 요약 */
+  fill($('rollSum'), [h('h3', { style: 'margin-top:0' }, (w + 1) + '주차 요약'), idx.map(function (i, d) {
+    var ap = [0, 0], bad = [], memos = [];
+    list.forEach(function (s) {
+      var c = R.cells[s.id][i];
+      [0, 1].forEach(function (hi) { if (c.st[hi * 2] || c.st[hi * 2 + 1]) ap[hi]++; });
+      var b = c.st.map(function (v, k) { return v === '결석' || v === '사유' || v === '미' ? (k + 1) + '교시 ' + valText(v) : ''; }).filter(Boolean);
+      if (b.length) bad.push(s.g + '-' + s.c + ' ' + s.name + '(' + b.join(', ') + ')');
+      if (c.memo) memos.push(s.g + '-' + s.c + ' ' + s.name + ': ' + c.memo);
+    });
+    return h('div', { style: 'margin-bottom:10px' },
+      h('b', null, dateLabel(R.dates[i]) + '(' + BOOT_DATA.days[d] + ')'), ' 신청 — 오전 ' + ap[0] + '명 · 오후 ' + ap[1] + '명',
+      bad.length ? h('div', null, h('span', { class: 'tag bad' }, '결석 · 사유 · 미입실'), ' ', bad.join(', ')) : null,
+      memos.length ? h('div', { class: 'note' }, '📝 ' + memos.join(' / ')) : null);
+  })]);
+}
+
+/** 15일 누적 — 하루 한 칸(위 오전 · 아래 오후), 오른쪽에 교시 수 집계 */
+function renderTotal(list) {
+  var R = T.sheet;
+  var titleText = '2026학년도 동계방학 자기주도학습 15일 누적 — ' + filterText();
+  var head = h('tr', null, h('th', { class: 'nm' }, '학번 · 성명'), h('th', null, ''),
+    R.dates.map(function (d, i) { return h('th', { class: i % 5 === 0 ? 'wk' : null }, shortDate(d), h('div', { class: 'wd' }, BOOT_DATA.days[i % 5])); }),
+    ['출석', '결석', '사유', '미입실', '출석률'].map(function (t) { return h('th', { class: 'sum' }, t); }));
+  var body = list.map(function (s) {
+    var tot = { '출석': 0, '결석': 0, '사유': 0, '미': 0, '예정': 0, '': 0 };
+    R.cells[s.id].forEach(function (c) { c.st.forEach(function (v) { tot[v]++; }); });
+    var done = tot['출석'] + tot['결석'] + tot['사유'] + tot['미'];
+    function cells(hi) {
+      return R.cells[s.id].map(function (c, i) {
+        var a = MARK[c.st[hi * 2]], b = MARK[c.st[hi * 2 + 1]];
+        var same = (a && a[0]) === (b && b[0]);
+        return h('td', { class: (!a && !b ? 'na' : same ? a[1] : 'mix') + (i % 5 === 0 ? ' wk' : '') + (c.memo && hi === (memoAt(c) < 2 ? 0 : 1) ? ' has-memo' : '') + ' tap',
+          title: c.memo || null, onclick: function () { dayDetail(s, i); } }, !a && !b ? '' : same ? a[0] : (a ? a[0] : '·') + (b ? b[0] : '·'));
+      });
+    }
+    return h('tbody', { class: 'stu' },
+      h('tr', null, h('td', { rowspan: '2', class: 'nm' }, s.sid + ' ' + s.name, s.gone ? h('div', { class: 'note' }, '명단에서 빠짐') : null),
+        h('td', { class: 'hf' }, '오전'), cells(0),
+        [tot['출석'], tot['결석'], tot['사유'], tot['미'], done ? Math.round(tot['출석'] / done * 100) + '%' : '-'].map(function (v) { return h('td', { rowspan: '2', class: 'sum' }, v); })),
+      h('tr', null, h('td', { class: 'hf' }, '오후'), cells(1)));
+  });
+  fill($('rollBox'), [
+    h('div', { class: 'print-title' }, titleText),
+    h('h3', { class: 'noprint', style: 'margin:0 0 8px;text-align:center' }, titleText),
+    h('div', { class: 'rollwrap' }, h('table', { class: 'roll total' }, h('thead', null, head), body))
+  ]);
+  fill($('rollSum'), h('p', { class: 'note', style: 'margin:0' },
+    '숫자는 모두 교시 수입니다(하루 종일 = 4교시). 출석률 = 출석 ÷ 이미 지난 신청 교시 — 사유도 출석으로 치지 않으니, 인정할 사유는 따로 살펴 주세요. ' +
+    '한 칸에 표시가 둘이면(예: ○✕) 앞이 첫째 교시, 뒤가 둘째 교시입니다.'));
+}
+
+function dayDetail(s, i) {
+  var R = T.sheet, c = R.cells[s.id][i], d = R.dates[i];
+  modal(dateLabel(d) + '(' + BOOT_DATA.days[i % 5] + ') · ' + s.sid + ' ' + s.name, h('div', null,
+    h('table', { class: 'list' }, h('tbody', null,
+      h('tr', null, h('th', null, '자리'), h('td', { class: 'l' }, c.seat ? c.seat + '번' : '없음')),
+      BOOT_DATA.periods.map(function (P, k) { return h('tr', null, h('th', null, (k + 1) + '교시 ' + P.s + '~' + P.e), h('td', { class: 'l' }, valText(c.st[k]))); }),
+      h('tr', null, h('th', null, '메모'), h('td', { class: 'l' }, c.memo || '-')))),
+    h('p', { class: 'note' }, '고치려면 [감독 화면에서 열기] 를 누른 뒤 좌석이나 아래 목록에서 [자세히] 를 누르세요.')), [
+    { label: '감독 화면에서 열기', onclick: function () { T.date = d; T.board = null; T.period = 1; showTab('sup'); } },
+    { label: '닫기', cls: 'primary' }]);
+}
+
+/* ═════════ 🧑‍🏫 명단 ═════════ */
+function buildRoster() {
+  var sel = filterSelect(function () { renderRoster(); });
+  var ta = h('textarea', { rows: '7', maxlength: '30000', placeholder: '신청 현황 시트에서 인원표부터 마지막 학생까지 드래그해 복사(Ctrl+C)한 뒤 여기에 붙여 넣으세요(Ctrl+V).' });
+  fill($('pane'), [
+    h('details', { class: 'card', id: 'bulkCard' },
+      h('summary', { style: 'cursor:pointer;font-weight:700' }, '📋 신청 현황 시트 붙여넣기'),
+      h('p', { class: 'note' }, '「연번 · 학년 · 반 · 번호 · 성명 · 시간 · 월~금」 꼴의 시트를 그대로 복사하면 됩니다. 학생마다 오전 · 오후 두 줄이고 1 이 신청입니다. ' +
+        '위쪽 인원표까지 함께 복사하면 요일마다 인원이 맞는지 견주어 드립니다. 이미 있는 학생은 신청 시간만 고치고, PIN 과 출결은 그대로 둡니다.'),
+      ta,
+      h('div', { class: 'toolbar', style: 'justify-content:flex-start;margin-top:8px' },
+        h('button', { class: 'btn', type: 'button', onclick: function () { bulk(ta, false); } }, '미리보기'),
+        h('button', { class: 'btn primary', type: 'button', onclick: function () { bulk(ta, true); } }, '명단에 넣기')),
+      h('div', { id: 'bulkBox' })),
+    h('div', { class: 'card', id: 'cntBox' }),
+    h('div', { class: 'card' },
+      h('div', { class: 'toolbar', style: 'justify-content:flex-start;margin-bottom:8px' }, h('b', null, '신청 명단 '), sel,
+        h('span', { class: 'tag', id: 'rosCnt' }, ''),
+        h('button', { class: 'btn', type: 'button', onclick: function () { loadRoster(); } }, '↻ 새로 불러오기')),
+      h('div', { id: 'rosBox' }, h('p', { class: 'note' }, '명단을 불러오는 중…')))
+  ]);
+  renderRoster();
+}
+
+/** 요일 × 오전/오후 인원표. want 가 있으면 다른 칸을 빨갛게 */
+function countTable(counts, want) {
+  return h('table', { class: 'list cnt' },
+    h('thead', null, h('tr', null, h('th', null, '인원'), BOOT_DATA.days.map(function (d) { return h('th', null, d); }))),
+    h('tbody', null, BOOT_DATA.halves.map(function (hf, hi) {
+      return h('tr', null, h('th', null, hf), BOOT_DATA.days.map(function (d, i) {
+        var n = counts[2 * i + hi], w = want ? want[2 * i + hi] : n;
+        return h('td', { class: n === w ? null : 'diff' }, n === w ? n : n + ' (시트 ' + w + ')');
+      }));
+    })));
+}
+
+function renderRoster() {
+  var box = $('rosBox');
+  if (!box) return;
+  if (!T.roster) return;
+  var all = T.roster.slice().sort(function (a, b) { return a.sid < b.sid ? -1 : 1; });
+  var counts = BOOT_DATA.days.concat(BOOT_DATA.days).map(function (x, i) { return all.filter(function (s) { return s.d[i]; }).length; });
+  fill($('cntBox'), [h('h3', { style: 'margin:0 0 8px;text-align:center' }, '신청 인원 — 모두 ' + all.length + '명'), countTable(counts)]);
+  if (!all.length) $('bulkCard').open = true;
+  var list = all.filter(inFilter);
+  $('rosCnt').textContent = list.length + '명';
+  fill(box, h('div', { class: 'rollwrap' }, h('table', { class: 'list ros' },
+    h('thead', null, h('tr', null, ['학년', '반', '번호', '이름', '시간'].map(function (t) { return h('th', null, t); }),
+      BOOT_DATA.days.map(function (d) { return h('th', null, d); }), h('th', null, 'PIN'), h('th', null, ''))),
+    list.map(rosterRow), rosterRow(null))));
+}
+
+function rosterRow(s) {
+  /* 고친 값은 T.drafts 에 둔다 — 다른 줄을 저장해 표를 새로 그려도 고치던 값이 사라지지 않게 */
+  var key = s ? s.id : 'new';
+  var orig = s ? { g: String(s.g), c: String(s.c), n: String(s.n), name: s.name, d: s.d.slice() }
+    : { g: '', c: '', n: '', name: '', d: BOOT_DATA.days.concat(BOOT_DATA.days).map(function () { return false; }) };
+  var cur = T.drafts[key] || orig;
+  var g = h('input', { type: 'number', min: '1', max: '2', value: cur.g, 'aria-label': '학년' });
+  var c = h('input', { type: 'number', min: '1', max: String(BOOT_DATA.classMax), value: cur.c, 'aria-label': '반' });
+  var n = h('input', { type: 'number', min: '1', max: String(BOOT_DATA.numMax), value: cur.n, 'aria-label': '번호' });
+  var nm = h('input', { type: 'text', maxlength: '5', value: cur.name, placeholder: s ? '' : '새 학생', 'aria-label': '이름' });
+  var chk = cur.d.map(function (on, i) {
+    return h('input', { type: 'checkbox', checked: on, 'aria-label': BOOT_DATA.days[Math.floor(i / 2)] + ' ' + BOOT_DATA.halves[i % 2] });
+  });
+  var body;
+  function now() {
+    return { g: g.value.trim(), c: c.value.trim(), n: n.value.trim(), name: nm.value.trim(), d: chk.map(function (x) { return x.checked; }) };
+  }
+  /* 처음 값과 다르면 「저장 안 됨」 으로 표시하고 T.drafts 에 담는다. 처음 값으로 되돌리면 지운다 */
+  function sync() {
+    var v = now();
+    var same = [v.g, v.c, v.n, v.name, v.d.join()].join('|') === [orig.g, orig.c, orig.n, orig.name, orig.d.join()].join('|');
+    if (same) delete T.drafts[key];
+    else { v.label = s ? s.sid + ' ' + s.name : '새 학생 줄' + (v.name ? '(' + v.name + ')' : ''); T.drafts[key] = v; }
+    if (body) body.classList.toggle('dirty', !same);
+  }
+  [g, c, n, nm].forEach(function (x) { x.addEventListener('input', sync); });
+  chk.forEach(function (x) { x.addEventListener('change', sync); });
+  function save(btn) {
+    var v = now();
+    btn.disabled = true;
+    tCall('apiTSaveStudent', [{ id: s ? s.id : '', g: Number(v.g), c: Number(v.c), n: Number(v.n), name: v.name, d: v.d }]).then(function (r) {
+      btn.disabled = false;
+      if (!r.ok) { if (r.msg) modal('저장하지 못했습니다', h('p', null, r.msg)); return; }
+      toast((s ? '고쳤습니다: ' : '넣었습니다: ') + r.sid + ' ' + v.name +
+        (r.pinCleared ? ' — 이름이 바뀌어 PIN 을 지웠습니다. 학생이 다음에 새로 정합니다.' : ''), r.pinCleared ? 4500 : 2600);
+      delete T.drafts[key];
+      T.ver = '';
+      loadRoster();
+    });
+  }
+  function two(el) { return h('td', { rowspan: '2' }, el); }
+  function half(hi) { return BOOT_DATA.days.map(function (d, i) { return h('td', { class: hi ? null : 'am' }, chk[2 * i + hi]); }); }
+  body = h('tbody', { class: 'stu' + (s ? '' : ' newrow') },
+    h('tr', null, two(g), two(c), two(n),
+      two([nm, s && s.fx ? h('span', { class: 'tag fxtag', title: '지정석 — 「📌 지정석」 탭에서 바꿉니다' }, '📌' + s.fx) : null]),
+      h('td', { class: 'am note' }, '오전'), half(0),
+      two(s ? [h('span', { class: 'tag ' + (s.pin ? 'ok' : 'warn') }, s.pin ? '정함' : '아직'), ' ',
+        s.pin ? h('button', { class: 'btn small danger', type: 'button', onclick: function () { resetPin(s); } }, '초기화') : null] : '-'),
+      two([h('button', { class: 'btn small primary', type: 'button', onclick: function (e) { save(e.currentTarget); } }, s ? '저장' : '＋ 추가'), ' ',
+        s ? h('button', { class: 'btn small danger', type: 'button', onclick: function () { delStudent(s); } }, '삭제') : null,
+        h('div', { class: 'unsaved' }, '● 저장 안 됨')])),
+    h('tr', null, h('td', { class: 'note' }, '오후'), half(1)));
+  if (T.drafts[key]) sync();
+  return body;
+}
+
+/** 저장하지 않은 줄의 이름표 목록 */
+function classDirty() {
+  return Object.keys(T.drafts).map(function (k) { return T.drafts[k].label; });
+}
+
+/** 저장하지 않은 줄이 있으면 「저장하지 않고 이동할까요?」 를 묻고, 이동하기로 하면 then() — 없으면 바로 then() */
+function confirmLeave(then) {
+  var list = classDirty();
+  if (!list.length) { then(); return; }
+  modal('저장하지 않은 변경이 있습니다', h('div', null,
+    h('p', { style: 'margin-top:0' }, '명단 탭에서 고친 내용을 아직 저장하지 않았습니다.'),
+    h('ul', { class: 'dirtylist' }, list.slice(0, 8).map(function (l) { return h('li', null, l); })),
+    list.length > 8 ? h('p', { class: 'note' }, '그 밖에 ' + (list.length - 8) + '줄 더') : null,
+    h('p', null, h('b', null, '저장하지 않고 이동할까요?'), ' 이동하면 고친 내용은 사라집니다.')), [
+    { label: '저장하지 않고 이동', cls: 'danger', onclick: function () { T.drafts = {}; then(); } },
+    { label: '돌아가서 저장하기', cls: 'primary' }
+  ]);
+}
+
+/* 창을 닫거나 새로 고칠 때도 — 브라우저가 「사이트에서 나가시겠습니까?」 를 묻는다 */
+window.addEventListener('beforeunload', function (e) {
+  if (T.token && classDirty().length) { e.preventDefault(); e.returnValue = ''; }
+});
+
+function delStudent(s) {
+  ask('명단에서 지우기', s.sid + ' ' + s.name + ' 학생을 신청 명단에서 지울까요? 지난 출결 기록은 시트 「기록」 에 그대로 남습니다.', '지우기').then(function (y) {
+    if (!y) return;
+    tCall('apiTDeleteStudent', [s.id]).then(function (r) {
+      if (!r.ok) { if (r.msg) modal('지우지 못했습니다', h('p', null, r.msg)); return; }
+      toast(s.name + ' 학생을 명단에서 지웠습니다.');
+      delete T.drafts[s.id];
+      T.ver = '';
+      loadRoster();
+    });
+  });
+}
+
+function bulk(ta, apply) {
+  if (!ta.value.trim()) { toast('붙여 넣을 내용이 없습니다.'); return; }
+  var go = function () {
+    tCall('apiTBulk', [ta.value, apply]).then(function (r) {
+      if (!r.ok) { if (r.msg) fill($('bulkBox'), h('div', { class: 'msg' }, r.msg)); return; }
+      if (apply) {
+        fill($('bulkBox'), h('div', { class: 'msg ok' }, '넣었습니다 — 추가 ' + r.added + '명 · 고침 ' + r.updated + '명'));
+        ta.value = '';
+        T.ver = '';
+        loadRoster();
+        return;
+      }
+      var same = !r.want || r.want.join() === r.counts.join();
+      var bad = r.rows.length - r.good;
+      fill($('bulkBox'), [
+        h('div', { class: 'msg ' + (bad || !same ? '' : 'ok') }, '읽은 학생 ' + r.rows.length + '명 · 넣을 수 있는 학생 ' + r.good + '명' +
+          (bad ? ' · 오류 ' + bad + '명(넣지 않습니다)' : '') +
+          (r.want ? (same ? ' · 시트 인원표와 요일마다 모두 같습니다 ✔' : ' · ⚠ 시트 인원표와 다른 칸이 있습니다(빨간 칸)') : ' · 인원표는 함께 붙여 넣지 않아 견주지 못했습니다')),
+        h('div', { style: 'margin:10px 0' }, countTable(r.counts, r.want)),
+        r.left.length ? h('p', { class: 'note' }, '붙여 넣은 표에는 없지만 지금 명단에 있는 학생 ' + r.left.length + '명 (저절로 지우지 않습니다): ' + r.left.join(', ')) : null,
+        h('div', { class: 'rollwrap' }, h('table', { class: 'list' },
+          h('thead', null, h('tr', null, h('th', null, '학번'), h('th', null, '이름'), h('th', null, '신청'), h('th', null, '결과'))),
+          h('tbody', null, r.rows.map(function (x) {
+            return h('tr', null, h('td', null, x.sid || '-'), h('td', null, x.name || '-'), h('td', null, x.err ? '-' : slotText(x.d)),
+              h('td', null, x.err ? h('span', { class: 'tag bad' }, x.err) : h('span', { class: 'tag ok' }, x.action)));
+          }))))
+      ]);
+    });
+  };
+  if (apply) ask('명단에 넣기', '붙여 넣은 학생을 신청 명단에 넣을까요? 이미 있는 학생은 신청 시간을 이 표대로 고칩니다.', '넣기').then(function (y) { if (y) go(); });
+  else go();
+}
+
+/** 신청 열 칸 → 「월 종일 · 화 오전 …」 (미리보기용) */
+function slotText(d) {
+  return BOOT_DATA.days.map(function (n, i) {
+    var a = d[2 * i], b = d[2 * i + 1];
+    return a && b ? n + ' 종일' : a ? n + ' 오전' : b ? n + ' 오후' : '';
+  }).filter(Boolean).join(' · ');
+}
+
+/* ═════════ 📌 지정석 — 학생에게 고정 자리를 준다 ═════════
+   지정석은 그 학생이 신청한 요일에만 맡아 둔다(서버 occupy_). 날짜와 상관없는 명단 정보라 T.roster 로 그린다. */
+var FX_DRAW = null;
+
+function fxBySeat() {
+  var m = {};
+  (T.roster || []).forEach(function (s) { if (s.fx) m[s.fx] = s; });
+  return m;
+}
+
+function buildFixed() {
+  fill($('pane'), [
+    h('div', { class: 'card noprint' },
+      h('div', { class: 'msg info', style: 'margin:0' },
+        h('div', null, h('b', null, '📌 지정석'), ' — 배치도에서 자리를 누르면 학생을 찾아 지정하거나, 지정을 풀 수 있습니다.'),
+        h('div', null, '그 학생이 신청한 요일에는 지정석을 맡아 두어 다른 학생이 앉을 수 없습니다 (그 학생이 오지 않은 날도). ' +
+          '신청하지 않은 요일에는 다른 학생도 앉을 수 있습니다.'),
+        h('div', null, '지정석 학생은 신청한 날 다른 자리를 고르지 않고, 와서 자기 자리를 눌러 「앉았어요」 를 알립니다. ' +
+          '알리기 전에는 감독 배치도에 점선(아직 안 앉음)으로 보입니다.'))),
+    h('div', { class: 'card' },
+      h('div', { class: 'pillrow', style: 'margin-top:0' },
+        h('span', { class: 'pill' }, '지정석 ', h('b', { id: 'fxCnt' }, '0'), ' 석'),
+        h('button', { class: 'btn small', type: 'button', onclick: function () { loadRoster(); } }, '↻ 새로 불러오기')),
+      h('div', { class: 'mapbox', id: 'fxmap' }),
+      h('div', { class: 'legend' },
+        h('span', null, h('i', { class: 'l1' }), '1학년'),
+        h('span', null, h('i', { class: 'l2' }), '2학년'),
+        h('span', null, '빈자리를 누르면 지정 · 지정석을 누르면 바꾸기 · 풀기'))),
+    h('div', { class: 'card', id: 'fxList' })
+  ]);
+  zoomBar($('fxmap'));
+  renderFixed();
+}
+
+function renderFixed() {
+  var box = $('fxmap');
+  if (!box) return;
+  if (!T.roster) { fill(box, h('p', { class: 'note' }, '명단을 불러오는 중…')); return; }
+  var m = fxBySeat();
+  var all = Object.keys(m).map(Number).sort(function (a, b) { return a - b; });
+  $('fxCnt').textContent = all.length;
+  drawMap(box, function (no) {
+    var s = m[no];
+    if (!s) return { cls: 'empty clickable', title: no + '번 · 지정석 아님 — 눌러서 학생 지정', onclick: function () { openFixed(no); } };
+    return {
+      cls: 'taken clickable g' + s.g,
+      title: no + '번 · 📌 ' + s.sid + ' ' + s.name + ' (신청 ' + (s.dt || '없음') + ')',
+      kids: [h('span', { class: 'gb' }, s.g), h('span', { class: 'no corner' }, h('span', { class: 'pin' }, '📌'), no), nameSpan(s.name), h('span', { class: 'sb' }, s.sid)],
+      onclick: function () { openFixed(no); }
+    };
+  });
+  var list = $('fxList');
+  if (!all.length) {
+    fill(list, [h('h3', { style: 'margin-top:0' }, '📌 지정석 목록'), h('p', { class: 'note' }, '아직 지정석이 없습니다. 위 배치도에서 자리를 눌러 학생에게 지정하세요.')]);
+    return;
+  }
+  fill(list, [
+    h('h3', { style: 'margin-top:0' }, '📌 지정석 목록 ', h('span', { class: 'tag' }, all.length + '석')),
+    h('div', { style: 'overflow-x:auto' }, h('table', { class: 'list' },
+      h('thead', null, h('tr', null, h('th', null, '자리'), h('th', null, '학번'), h('th', null, '이름'), h('th', null, '신청'), h('th', null, ''))),
+      h('tbody', null, all.map(function (no) {
+        var s = m[no];
+        return h('tr', null,
+          h('td', null, h('b', null, '📌 ' + no + '번')),
+          h('td', null, h('span', { class: 'tag g' + s.g }, s.g + '학년'), ' ', s.sid),
+          h('td', null, s.name),
+          h('td', null, s.dt),
+          h('td', null, h('button', { class: 'btn small', type: 'button', onclick: function () { scrollToSeat($('fxmap'), no); openFixed(no); } }, '바꾸기 · 풀기')));
+      }))))
+  ]);
+}
+
+/** 자리 하나 — 지금 누구의 지정석인지 보여 주고, 학생을 찾아 지정 · 바꾸기 · 풀기 */
+function openFixed(no) {
+  if (!T.roster) loadRoster();
+  var cur = fxBySeat()[no] || null;
+  var q = h('input', { type: 'text', maxlength: '10', placeholder: '이름 또는 학번', autocomplete: 'off', class: 'pin-q' });
+  var box = h('div', { class: 'pin-list' });
+  /* 「바꿀까요?」 를 띄운 학생 아이디 (다른 학생의 지정석을 넘길 때) */
+  var asking = '';
+  function draw() {
+    if (!box.isConnected) return;
+    var s = q.value.trim();
+    if (!T.roster) { fill(box, h('p', { class: 'note' }, '명단을 불러오는 중…')); return; }
+    if (!s) { fill(box, h('p', { class: 'note' }, (cur ? '다른 학생으로 바꾸려면' : '이 자리를 줄 학생의') + ' 이름이나 학번을 적어 주세요.')); return; }
+    var all = T.roster.filter(function (st) { return st.name.indexOf(s) >= 0 || st.sid.indexOf(s) >= 0; });
+    if (!all.length) { fill(box, h('p', { class: 'note' }, '찾는 학생이 명단에 없습니다.')); return; }
+    fill(box, [all.slice(0, FIND_MAX).map(function (st) {
+      var act;
+      if (st.fx === no) act = h('span', { class: 'tag ok' }, '지금 이 자리');
+      else if (asking === st.id) {
+        act = h('span', { class: 'pin-ask' }, cur.name + ' 학생의 지정을 풀고 바꿀까요? ',
+          h('button', { class: 'btn small primary', type: 'button', onclick: function () { give(st, true); } }, '바꾸기'),
+          h('button', { class: 'btn small', type: 'button', onclick: function () { asking = ''; draw(); } }, '취소'));
+      } else {
+        act = h('button', { class: 'btn small primary', type: 'button', onclick: function () {
+          if (cur) { asking = st.id; draw(); } else give(st, false);
+        } }, '📌 ' + no + '번으로 지정');
+      }
+      return h('div', { class: 'pin-row' },
+        h('span', { class: 'tag g' + st.g }, st.g + '학년'),
+        h('span', { class: 'fp-sid' }, st.sid),
+        h('b', null, st.name),
+        h('span', { class: 'note' }, '신청 ' + st.dt + (st.fx && st.fx !== no ? ' · 지금 지정석 ' + st.fx + '번 (옮김)' : '')),
+        act);
+    }), all.length > FIND_MAX ? h('p', { class: 'note' }, '그 밖에 ' + (all.length - FIND_MAX) + '명 더 — 더 자세히 적어 주세요.') : null]);
+  }
+  function give(st, replace) {
+    tCall('apiTSetFixed', [st.id, no, replace]).then(function (r) {
+      if (!r.ok) { if (r.msg) toast(r.msg, 4500); if (r.taken) loadRoster(); return; }
+      closeModal(); FX_DRAW = null;
+      toast('📌 ' + no + '번을 ' + st.name + ' 학생의 지정석으로 정했습니다.' +
+        (r.before ? ' (예전 지정석 ' + r.before + '번은 풀림)' : '') + (r.freed ? ' (' + r.freed + ' 학생의 지정은 풀림)' : ''), 4000);
+      if (r.note) modal('오늘은 그대로 둡니다', h('p', null, r.note));
+      T.ver = '';
+      loadRoster();
+    });
+  }
+  function release() {
+    ask('지정석 풀기', no + '번 지정석을 풀까요? ' + cur.sid + ' ' + cur.name + ' 학생은 다음부터 다른 학생처럼 빈자리를 골라 앉습니다. ' +
+      '(오늘 이미 앉았으면 오늘 자리는 그대로 남습니다)', '풀기').then(function (y) {
+      if (!y) return;
+      tCall('apiTSetFixed', [cur.id, 0]).then(function (r) {
+        if (!r.ok) { if (r.msg) modal('풀지 못했습니다', h('p', null, r.msg)); return; }
+        toast(no + '번 지정석을 풀었습니다.');
+        T.ver = '';
+        loadRoster();
+      });
+    });
+  }
+  q.addEventListener('input', function () { asking = ''; draw(); });
+  FX_DRAW = draw;
+  var buttons = [];
+  if (cur) buttons.push({ label: '📌 지정 풀기', cls: 'danger', onclick: function () { release(); return false; } });
+  buttons.push({ label: '닫기' });
+  modal('📌 ' + no + '번 지정석', h('div', null,
+    cur ? h('div', { class: 'whoami', style: 'margin-top:0' },
+      h('div', { class: 'big' }, cur.g + '학년 ' + cur.c + '반 ' + cur.n + '번 · ' + cur.name + ' (' + cur.sid + ')'),
+      h('p', { class: 'note' }, '신청 ' + cur.dt + ' — 신청한 날에는 이 자리를 맡아 둡니다.'))
+      : h('p', { class: 'note', style: 'margin-top:0' }, '아직 아무에게도 주지 않은 자리입니다. 지정할 학생을 찾아 [📌 ' + no + '번으로 지정] 을 누르세요.'),
+    q, box), buttons);
+  draw();
+}
+
+/* ── 시작 ── */
+if (T.token) start(); else tGate();
+</script>
