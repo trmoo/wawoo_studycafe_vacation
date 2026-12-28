@@ -93,6 +93,11 @@ function build(kind, opts) {
   if (opts.notice) html = html.replace('<footer>', () =>
     '<div style="background:#fff5df;border-top:2px solid #d9a12a;padding:9px 14px;font:14px/1.6 sans-serif;color:#8a5a00;text-align:center">' +
     opts.notice + '</div>\n<footer>');
+  /* 체험판 — 실제 앱으로 잘못 알지 않게 맨 위에 띠를 두르고 창 제목에도 적는다 */
+  if (opts.strip) {
+    html = html.replace(/<body([^>]*)>/, (m) => m + '\n<div class="noprint" style="background:#b45309;color:#fff;padding:9px 14px;font:700 15px/1.5 sans-serif;text-align:center">' + opts.strip + '</div>')
+      .replace('</title>', () => ' — 체험판</title>');
+  }
   fs.mkdirSync(path.dirname(opts.out), { recursive: true });
   fs.writeFileSync(opts.out, html, 'utf8');
   return { out: opts.out, kb: Math.round(Buffer.byteLength(html, 'utf8') / 1024) };

@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<!--
+  겨울방학 자습실 좌석배치도 — 체험판 안내
+  © 2026 티쳐무 · 모든 권리 보유 (오픈소스 라이선스 없음)
+  {{PW}} · {{SAMPLE}} 자리는 tools/site.js 가 채운다.
+-->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>겨울방학 자습실 좌석배치도 — 체험판</title>
+<style>
+  :root { --bg:#eef1f8; --ink:#1f2937; --muted:#6b7280; --stu:#2b5ad9; --tch:#0f766e; --line:#dfe4ee; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:17px/1.65 'Pretendard','Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR',sans-serif; word-break: keep-all; }
+  .strip { background:#b45309; color:#fff; font-weight:700; text-align:center; padding:9px 14px; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 24px 16px 40px; }
+  h1 { text-align:center; font-size: 32px; line-height:1.3; margin: 6px 0 4px; }
+  .lead { text-align:center; color: var(--muted); margin: 0 0 22px; }
+  .cards { display:grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .card { background:#fff; border-radius: 20px; padding: 20px 22px; box-shadow: 0 2px 12px rgba(30,50,90,.07); min-width: 0; }
+  .card.full { margin-top: 18px; }
+  .card h2 { margin: 0 0 4px; font-size: 24px; }
+  .go { display:block; text-align:center; background: var(--stu); color:#fff; text-decoration:none; font-weight:800; font-size: 21px; border-radius: 14px; padding: 15px 10px; margin: 12px 0; }
+  .tch .go { background: var(--tch); }
+  .go:hover { filter: brightness(.88); }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; background:#f5f7fb; }
+  th, td { border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: left; white-space: nowrap; }
+  td:first-child { white-space: normal; }
+  ul, ol { padding-left: 22px; margin: 10px 0 0; } li { margin: 4px 0; }
+  textarea { width:100%; height: 190px; font: 13px/1.5 Consolas, monospace; border:1px solid var(--line); border-radius: 10px; padding: 10px; tab-size: 6; white-space: pre; }
+  button { font: inherit; font-weight:700; border: 1px solid var(--line); background:#f3f5fa; border-radius: 10px; padding: 8px 16px; cursor: pointer; margin-top: 8px; }
+  .note { color: var(--muted); font-size: 15px; }
+  footer { text-align:center; color: var(--muted); font-size: 14px; margin-top: 24px; }
+  @media (max-width: 720px) { .cards { grid-template-columns: 1fr; gap: 14px; } h1 { font-size: 25px; } .wrap { padding: 16px 12px 30px; } .card { padding: 16px; } }
+</style>
+</head>
+<body>
+<div class="strip">체험판입니다 — 여기서 고른 자리는 실제로 정해지지 않습니다.</div>
+<div class="wrap">
+  <h1>⛄ 겨울방학 자습실 좌석배치도 체험판</h1>
+  <p class="lead">지어낸 학생 36명으로 마음껏 눌러 보세요. 새로 고치면 처음 상태로 돌아갑니다.</p>
+
+  <div class="cards">
+    <section class="card">
+      <h2>🧑‍🎓 학생 화면</h2>
+      <a class="go" href="student.html">학생으로 들어가 보기 →</a>
+      <div class="scroll"><table>
+        <tr><th>이런 학생</th><th>학번</th><th>이름</th><th>PIN</th></tr>
+        <tr><td>종일 신청</td><td>10105</td><td>김하랑</td><td>3141</td></tr>
+        <tr><td>오전 신청 · 처음 들어옴</td><td>20307</td><td>이서온</td><td>비워 두기</td></tr>
+        <tr><td>오후만 신청</td><td>10336</td><td>박도담</td><td>2718</td></tr>
+        <tr><td>📌 지정석 40번</td><td>10237</td><td>최다온</td><td>1618</td></tr>
+      </table></div>
+      <ul>
+        <li>빈자리를 눌러 오늘 자리를 정하고, 한 번 바꿔 보세요. 두 번째부터는 막힙니다.</li>
+        <li>박도담은 오후만 신청해서 <b>12:10 전에는 고를 수 없다</b>는 안내가 나옵니다.</li>
+        <li>다른 학생은 홍*동처럼 가린 이름만 보입니다.</li>
+      </ul>
+    </section>
+    <section class="card tch">
+      <h2>🧑‍🏫 교사 화면</h2>
+      <a class="go" href="teacher.html">교사로 들어가 보기 →</a>
+      <div class="scroll"><table>
+        <tr><th>이름</th><th>체험용 비밀번호</th></tr>
+        <tr><td>아무 한글 이름 (예: 김감독)</td><td>{{PW}}</td></tr>
+      </table></div>
+      <ul>
+        <li><b>🪑 감독</b> — 좌석을 눌러 1~4교시 출결과 메모를 남겨 보세요.</li>
+        <li><b>📋 출석부</b> — 1주차에 지난 기록이 있습니다. 15일 누적과 인쇄도 됩니다.</li>
+        <li><b>🧑‍🏫 명단</b> — 아래 연습용 표를 붙여 넣어 보세요.</li>
+        <li><b>📌 지정석</b> — 자리를 눌러 학생에게 주거나 풉니다.</li>
+      </ul>
+    </section>
+  </div>
+
+  <section class="card full">
+    <h2>📋 명단 붙여넣기 연습</h2>
+    <ol>
+      <li>아래 [연습용 표 복사] 를 누릅니다.</li>
+      <li>교사 화면 → <b>명단</b> → <b>신청 현황 시트 붙여넣기</b> 칸에 붙여 넣고 [미리보기] 를 누릅니다.</li>
+      <li>인원표와 같다는 표시가 나오면 [명단에 넣기] 를 누릅니다.</li>
+    </ol>
+    <p><textarea id="sample" readonly aria-label="연습용 신청 현황 표">{{SAMPLE}}</textarea>
+    <button type="button" id="copy">연습용 표 복사</button></p>
+    <p class="note">실제로는 가지고 있는 신청 현황 시트에서 인원표부터 마지막 학생까지 복사하면 됩니다.</p>
+  </section>
+
+  <section class="card full">
+    <h2>알아 두실 것</h2>
+    <ul>
+      <li>체험판의 시계는 <b>2027년 1월 20일(수) 10:50</b>, 오전 2교시에서 출발합니다.</li>
+      <li>입력한 내용은 이 브라우저 창 안에만 있고 아무 데도 보내지 않습니다.</li>
+      <li>학생 체험과 교사 체험은 따로 돕니다. 학생 화면에서 고른 자리가 교사 화면에 나타나지 않습니다.</li>
+      <li>체험용 비밀번호는 실제 앱에서 쓸 수 없습니다.</li>
+    </ul>
+  </section>
+  <footer><a href="./">← 실제 앱 첫 화면으로</a></footer>
+</div>
+<script>
+  document.getElementById('copy').addEventListener('click', function () {
+    var b = this, t = document.getElementById('sample');
+    function done(ok) { b.textContent = ok ? '✔ 복사했습니다' : '표를 눌러 직접 복사해 주세요'; setTimeout(function () { b.textContent = '연습용 표 복사'; }, 2500); }
+    function old() { t.select(); var ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; } done(ok); }
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(t.value).then(function () { done(true); }, old);
+    else old();
+  });
+</script>
+</body>
+</html>

@@ -34,6 +34,11 @@ jobs:
       - name: 빌드 결과 점검
         run: |
           test -s dist/site/index.html
+          for f in demo.html student.html teacher.html; do test -s "dist/site/$f" || { echo "없음: $f"; exit 1; }; done
+          for f in student.html teacher.html; do
+            grep -q 'FAKEGAS' "dist/site/$f"
+            if grep -q 'var REMOTE_URL = "https:' "dist/site/$f"; then echo "체험판이 실제 서버를 부름: $f"; exit 1; fi
+          done
           for f in app/index.html app/teacher.html; do
             test -s "dist/site/$f" || { echo "없음: $f"; exit 1; }
             grep -q 'var REMOTE_URL = "https:' "dist/site/$f"

@@ -11,6 +11,8 @@
 **https://trmoo.github.io/wawoo_studycafe_vacation/** — 학생 · 교사 바로가기. QR 도 이 주소로 만듭니다.
 구글 계정이 여러 개 로그인된 폰에서도 열리도록, 화면은 깃허브에서 띄우고 서버(시트)는 앱스 스크립트를 씁니다.
 
+체험판(지어낸 데이터): https://trmoo.github.io/wawoo_studycafe_vacation/demo.html
+
 ## 설치
 
 `npm run pack` 이 `dist/appsscript/` 에 붙여 넣을 파일과 **「붙여넣는 순서.md」** 를 만듭니다. 차례대로 따라 하세요. 요약하면
